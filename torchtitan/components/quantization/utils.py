@@ -65,16 +65,24 @@ def has_quantization(model_config) -> bool:
         _float8_experts_cache,
         Float8Linear,
     )
-    from torchtitan.components.quantization.mx import _mxfp8_experts_cache, MXFP8Linear
+    from torchtitan.components.quantization.mx import (
+        _mxfp8_experts_cache,
+        _mxfp8_linear_cache,
+        MXFP8Linear,
+    )
 
     quant_linear_types: list[type] = []
     if Float8Linear is not None:
         quant_linear_types.append(Float8Linear.Config)
     if MXFP8Linear is not None:
         quant_linear_types.append(MXFP8Linear.Config)
+    quant_linear_types.extend(
+        cls.Config for cls in _mxfp8_linear_cache.values()  # type: ignore[attr-defined]
+    )
 
-    has_quant_linear = bool(quant_linear_types) and any(
+    has_quant_linear = any(
         isinstance(config, tuple(quant_linear_types))
+        or getattr(type(config)._owner, "quantizes_weights", False)
         for _fqn, config, _parent, _attr in model_config.traverse(Linear.Config)
     )
     quant_experts_types = tuple(

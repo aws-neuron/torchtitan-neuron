@@ -66,7 +66,7 @@ model_spec = model_registry(
   * `"mxfp8_rceil"` (default): MXFP8 dynamic quantization with RCEIL rounding mode when computing the e8m0 scale factors.
   * `"mxfp8_cublas"`: Use the cuBLAS-based MXFP8 recipe for best performance on B200 GPUs.
   * `"mxfp8_cublas_rceil"`: Uses round-ceiling mode for scale calculation.
-* `fqns` (optional): List of fully qualified names to filter which Linear modules to convert. Only `Linear.Config` entries whose FQN contains a match are swapped to `MXFP8Linear.Config`. If empty, all Linear modules are converted.
+* `fqns` (optional): List of fully qualified names to filter which Linear modules to convert. Only `Linear.Config` entries whose FQN contains a match are swapped to `MXFP8Linear.Config`. If empty, all Linear modules are converted. A matching `Linear` subclass that sets `quantizable_matmul = True` on its own class (e.g. gpt-oss `ScaledBiasRowwiseLinear`) is swapped to a generated MXFP8 subclass that keeps its forward logic.
 * `model_compile_enabled`: set to `True` when `torch.compile` is enabled for the model (required for competitive performance).
 
 **Hardware Requirements:**

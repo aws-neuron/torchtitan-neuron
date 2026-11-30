@@ -1,9 +1,13 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
+import math
+import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast, ClassVar
 
@@ -19,10 +23,25 @@ from torchtitan.distributed.minimal_async_ep import (
     init_buffer as minimal_async_ep_init_buffer,
     MinimalAsyncEPDispatchMetadata,
 )
+from torchtitan.distributed.neuron_ep import (
+    build_ep_replica_group_ranks,
+    build_packed_source_indices,
+    gmm_align,
+    permute_a2av_dispatch_compact,
+    unpermute_a2av_combine_packed,
+)
 from torchtitan.distributed.spmd_types import current_spmd_mesh, maybe_set_sparse_mesh
 from torchtitan.distributed.utils import get_spmd_backend
 from torchtitan.ops.scatter_add import deterministic_scatter_add
 from torchtitan.tools.utils import device_module, device_type
+
+
+# The packed routing kernel groups rows into at most this many segments.
+_PACKED_ROUTING_MAX_GROUPS = 128
+# Set to 1 to check, in eager mode, that the router's per-expert counts are the exact
+# histogram of the top-k expert ids the packed routing kernel groups by (debug only:
+# it synchronizes with the device, and is skipped under torch.compile).
+_CHECK_ROUTING_COUNTS_ENV = "TORCHTITAN_NEURON_EP_CHECK_ROUTING_COUNTS"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,6 +60,27 @@ class AllToAllDispatchMetadata(LocalDispatchMetadata):
     permuted_indices: torch.Tensor  # for _unpermute
     input_splits: list[int]
     output_splits: list[int]
+
+
+@dataclass(frozen=True, kw_only=True)
+class NeuronEPDispatchMetadata(LocalDispatchMetadata):
+    """Metadata returned by NeuronEPTokenDispatcher.dispatch() for use in combine().
+
+    ``token_indices_experts_sorted_N`` / ``topk_scores_experts_sorted_N`` are the
+    pre-expanded (N = T*top_k) per-row token-id and gate-score maps, index-aligned
+    with the kernel's ``routed_input_ND`` rows so combine can apply scores and
+    scatter-add back to T tokens. They are TOKEN-MAJOR (``arange(N)//top_k`` and
+    ``topk_scores_TK.reshape(-1)``): the dispatcher leaves the expert-sort to the
+    kernel's packed-index permute, so combine relies only on 1:1 alignment with
+    the kernel row order, not on the ordering being expert-sorted. (The field names
+    keep the ``_experts_sorted_N`` suffix for historical/dataclass compatibility.)
+    """
+
+    send_counts_Ee: torch.Tensor  # noqa: N815  # int32 [EP, NLE]
+    recv_counts_1E: torch.Tensor  # noqa: N815  # int32 [1, EP], rows received per source
+    compact_capacity: int  # row count of the packed [C,H] expert buffer
+    packed_source_indices_N: torch.Tensor  # noqa: N815
+    regroup_indices_C: torch.Tensor | None = None  # noqa: N815  # inverse layout
 
 
 class LocalTokenDispatcher(Configurable):
@@ -744,6 +784,552 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         out_unpermuted_RD = routed_output_RD.new_empty(input_shape)
         out_unpermuted_RD[permuted_indices, :] = routed_output_RD
         return out_unpermuted_RD[:-1]
+
+
+class NeuronEPTokenDispatcher(BaseEPTokenDispatcher):
+    """EP token dispatcher backed by Neuron NKI all-to-all-v kernels.
+
+    Design:
+
+    1. Packed capacity. The EP path sends real per-destination counts into a
+       packed ``[C,H]`` receive buffer. The aligned capacity
+       ``C = FSDP * local_batch * global_sequence_length`` is the unique-token
+       count represented by the EP group. With multiple local experts, capacity
+       scales by ``min(top_k, num_local_experts)`` once that path is enabled.
+       The kernel output is ``[C,H]``, so its element count is ``C * H``. Its
+       NKI kernel overlaps the count exchange with local payload packing.
+
+    2. Token-major kernel input. Feeds the NKI ``permute_a2av`` kernel a TOKEN-MAJOR
+       ``routed_input_ND`` (row ``r = t*K + k`` = token ``t`` replicated for its k-th
+       expert choice) and lets the kernel's packed vector do the routing sort
+       in a single pass -- no glue-side argsort + gather.
+
+    The published A2AV kernels currently require Trn3, LNC=2, EP >= 8, and
+    complete four-rank device groups. When a rank owns multiple experts, a
+    single count-matrix exchange identifies the expert subsegments and the
+    dispatch collectives place them directly in local-expert-major order.
+
+    Scope: EP with ``num_experts % ep_size == 0``. TP/SP (``sp_size > 1``) is supported
+    -- routing is unaffected by the sequence shard (the packed vector keys off expert ids
+    only, and the a2a-v round-trip preserves per-row identity), so SP only offsets the
+    final scatter in ``combine`` to global token positions. CP is not supported.
+
+    Tensor shape suffixes (module-local): ``N`` routed rows (T*top_k), ``D``/``H`` hidden,
+    ``E`` EP degree, ``e`` local experts per rank, and ``C`` packed receive capacity.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseEPTokenDispatcher.Config):
+        # Optional per-source capacity override. The packed buffer has
+        # EP*min(top_k, num_local_experts)*capacity_per_expert rows when set.
+        capacity_per_expert: int | None = None
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self._cap_override = config.capacity_per_expert
+        # Experts that process whole row blocks raise this so the receive
+        # capacity is a multiple of their block size: an int, or a function of
+        # (local token count, EP degree) when the block size follows the load.
+        self.capacity_multiple: int | Callable[[int, int], int] = 1
+        # Rows of receive capacity added past the model bound with more than one
+        # local expert, for experts whose last block can run past the received rows.
+        self.multi_expert_capacity_slack = 0
+        # Experts that never read the receive rows past the received count clear
+        # this, so dispatch does not zero the rest of the capacity (and combine
+        # does not zero the rest of the gradient).
+        self.zero_recv_tail = True
+        # Read outside torch.compile: the runtime's per-peer A2A-v payload bound.
+        block_bytes = os.environ.get("NEURON_RT_DBG_MAX_A2AV_BLOCK_SIZE")
+        self._a2av_block_bytes = int(block_bytes) if block_bytes else None
+        # Full SPMD replica-group rank lists for nki.collectives.ReplicaGroup,
+        # set in wire_meshes once the EP mesh is known.
+        self._ep_ranks: list[list[int]] | None = None
+
+    def wire_meshes(self, *, ep_mesh, tp_mesh) -> None:
+        super().wire_meshes(ep_mesh=ep_mesh, tp_mesh=tp_mesh)
+        if ep_mesh is not None:
+            if self.num_experts % ep_mesh.size() != 0:
+                raise ValueError(
+                    f"neuron_ep requires num_experts ({self.num_experts}) divisible by "
+                    f"ep_size ({ep_mesh.size()})."
+                )
+            self._ep_ranks = build_ep_replica_group_ranks(ep_mesh)
+
+    def _packed_capacity(
+        self,
+        local_token_count: int,
+        ep_size: int,
+        num_local_experts: int,
+    ) -> int:
+        """Return the dropless receive capacity, aligned for grouped mm and experts.
+
+        ``local_token_count * ep_size`` equals
+        ``FSDP * local_batch * global_sequence_length`` for the EP/TP mesh.
+        A token can target at most ``min(top_k, num_local_experts)`` experts on
+        one destination rank because its top-k expert IDs are distinct.
+        """
+        multiple = self.capacity_multiple
+        if callable(multiple):
+            multiple = multiple(local_token_count, ep_size)
+        alignment = math.lcm(gmm_align(), multiple)
+
+        expert_multiplier = min(self.top_k, num_local_experts)
+        model_capacity = local_token_count * ep_size * expert_multiplier
+        capacity = model_capacity
+        if self._cap_override is not None:
+            capacity = ep_size * expert_multiplier * self._cap_override
+            if capacity < model_capacity:
+                raise ValueError(
+                    "compact neuron_ep requires "
+                    "EP*min(top_k,num_local_experts)*capacity_per_expert "
+                    ">= model capacity "
+                    f"({ep_size}*{expert_multiplier}*{self._cap_override}="
+                    f"{capacity} < {model_capacity})."
+                )
+        if num_local_experts > 1:
+            capacity += self.multi_expert_capacity_slack
+        return ((capacity + alignment - 1) // alignment) * alignment
+
+    def _build_packed_routing(
+        self,
+        topk_expert_ids_TK: torch.Tensor,
+        num_local_tokens_per_expert_E: torch.Tensor,
+    ):
+        """Build stable expert-major routing with the packed routing kernel.
+
+        Returns ``(counts[1, E], source_indices[N])`` for E global experts. Expert
+        segments preserve token-major arrival order, with every routed row
+        appearing exactly once. With one local expert per rank an expert is a
+        destination rank.
+        """
+        # The router already counts local tokens for each expert; with distinct
+        # top-k choices these are exactly the per-expert row counts. The kernel
+        # does not check this: a count that is not the histogram of the ids gives
+        # an invalid permutation.
+        send_counts_1E = num_local_tokens_per_expert_E.to(torch.int32).view(1, -1)
+        if (
+            os.environ.get(_CHECK_ROUTING_COUNTS_ENV) == "1"
+            and not torch.compiler.is_compiling()
+        ):
+            histogram_E = torch.bincount(
+                topk_expert_ids_TK.reshape(-1).cpu().to(torch.int64),
+                minlength=send_counts_1E.shape[1],
+            )
+            if not torch.equal(histogram_E, send_counts_1E.view(-1).cpu().long()):
+                raise ValueError(
+                    "neuron_ep per-expert token counts are not the histogram of the "
+                    "top-k expert ids (are a token's top-k expert ids distinct?)."
+                )
+        packed_source_indices_N = build_packed_source_indices(
+            topk_expert_ids_TK.reshape(-1), send_counts_1E
+        )
+        return send_counts_1E, packed_source_indices_N
+
+    def _build_compact_send_table(
+        self,
+        topk_expert_ids_TK: torch.Tensor,
+        n: int,
+        ep_size: int,
+        num_local_experts: int = 1,
+    ):
+        """Build packed send routing grouped by destination-local expert.
+
+        Each destination segment contains real rows only, ordered as
+        ``[local expert 0 | local expert 1 | ...]``. ``send_counts_Ee`` carries
+        that same per-destination, per-local-expert segmentation directly into
+        the single packed A2AV API.
+
+        Returns the ``[EP, NLE]`` counts and the destination-major source-row
+        permutation.
+        """
+        device = topk_expert_ids_TK.device
+        flat_experts_N = topk_expert_ids_TK.reshape(-1).to(torch.int64)
+        onehot_NE = torch.nn.functional.one_hot(
+            flat_experts_N,
+            num_classes=self.num_experts,
+        )
+        row_within_expert_N = (
+            onehot_NE.cumsum(dim=0)[torch.arange(n, device=device), flat_experts_N] - 1
+        )
+        send_counts_Ee = (
+            onehot_NE.sum(dim=0).to(torch.int64).view(ep_size, num_local_experts)
+        )
+        expert_offsets_Ee = send_counts_Ee.cumsum(dim=1) - send_counts_Ee
+        dest_N = flat_experts_N // num_local_experts
+        local_expert_N = flat_experts_N % num_local_experts
+        row_within_dest_N = (
+            expert_offsets_Ee[dest_N, local_expert_N] + row_within_expert_N
+        )
+
+        rank_counts_E = send_counts_Ee.sum(dim=1)
+        rank_displacements_E = rank_counts_E.cumsum(0) - rank_counts_E
+        packed_positions_N = rank_displacements_E[dest_N] + row_within_dest_N
+        packed_source_indices_N = torch.empty(
+            n,
+            dtype=torch.int32,
+            device=device,
+        )
+        packed_source_indices_N[packed_positions_N] = torch.arange(
+            n,
+            dtype=torch.int32,
+            device=device,
+        )
+        return send_counts_Ee.to(torch.int32), packed_source_indices_N
+
+    def _dispatch_compact(
+        self,
+        routed_input_ND: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+        token_indices_per_row_N: torch.Tensor,
+        topk_scores_per_row_N: torch.Tensor,
+        num_local_tokens_per_expert_E: torch.Tensor,
+        n: int,
+        ep_size: int,
+        num_local_experts: int,
+        recv_capacity: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, NeuronEPDispatchMetadata]:
+        """Send only real rows and return them in expert-major order."""
+        if self.num_experts <= _PACKED_ROUTING_MAX_GROUPS:
+            # Destination-major, then local-expert order is ascending global expert
+            # id, so the scan kernel groups rows by expert id with the router's
+            # per-expert counts, for any number of local experts.
+            send_counts_1E, packed_source_indices_N = self._build_packed_routing(
+                topk_expert_ids_TK, num_local_tokens_per_expert_E
+            )
+            send_counts_Ee = send_counts_1E.view(ep_size, num_local_experts)
+        else:
+            send_counts_Ee, packed_source_indices_N = self._build_compact_send_table(
+                topk_expert_ids_TK,
+                n,
+                ep_size,
+                num_local_experts,
+            )
+        (
+            routed_input_RD,
+            recv_counts_1E,
+            padded_counts_e,
+            regroup_indices_C,
+        ) = permute_a2av_dispatch_compact(
+            routed_input_ND,
+            packed_source_indices_N,
+            send_counts_Ee,
+            recv_capacity,
+            self._ep_ranks,
+            zero_tail=self.zero_recv_tail,
+        )
+        metadata = NeuronEPDispatchMetadata(
+            token_indices_experts_sorted_N=token_indices_per_row_N,
+            topk_scores_experts_sorted_N=topk_scores_per_row_N,
+            send_counts_Ee=send_counts_Ee,
+            recv_counts_1E=recv_counts_1E,
+            compact_capacity=recv_capacity,
+            packed_source_indices_N=packed_source_indices_N,
+            regroup_indices_C=regroup_indices_C,
+        )
+        return routed_input_RD, padded_counts_e, metadata
+
+    # pyrefly: ignore [bad-override]
+    def dispatch(
+        self,
+        x_TD: torch.Tensor,
+        topk_scores_TK: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+        num_local_tokens_per_expert_E: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, NeuronEPDispatchMetadata]:
+        """Packed dispatch through the published NKILib A2AV API.
+
+        The glue does not expert-sort on the send side. We expand ``x_TD`` to
+        token-major ``routed_input_ND`` (row r = t*K + k = token t replicated for
+        its k-th expert) and let the kernel gather rows from the packed vector.
+        """
+        if self.ep_mesh is None:
+            # Local (EP=1) fallback: unchanged. LocalTokenDispatcher.dispatch still
+            # does expert-sort on the send side and consumes num_local_tokens_per_expert_E
+            # verbatim; only the EP path benefits from the token-major kernel-permute layout.
+            return LocalTokenDispatcher.dispatch(
+                self,
+                x_TD,
+                topk_scores_TK,
+                topk_expert_ids_TK,
+                num_local_tokens_per_expert_E,
+            )
+        assert self._ep_ranks is not None
+        ep_size = self.ep_mesh.size()
+        num_local_experts = self.num_experts // ep_size
+        t = x_TD.shape[0]
+        k = topk_expert_ids_TK.shape[1]
+        if topk_expert_ids_TK.shape != topk_scores_TK.shape:
+            raise ValueError(
+                "neuron_ep requires matching top-k score and expert-id shapes; "
+                f"got {tuple(topk_scores_TK.shape)} and "
+                f"{tuple(topk_expert_ids_TK.shape)}."
+            )
+        expected_routing_shape = (t, self.top_k)
+        if topk_expert_ids_TK.shape != expected_routing_shape:
+            raise ValueError(
+                "neuron_ep requires routing shape "
+                f"{expected_routing_shape}. Got {tuple(topk_expert_ids_TK.shape)}."
+            )
+        if ep_size < 8 or ep_size % 4 != 0:
+            raise ValueError(
+                "packed neuron_ep requires ep_size >= 8 in complete four-rank "
+                f"Trn3 device groups. Got {ep_size}."
+            )
+        # A token sends at most one row to each expert of a destination, so one peer
+        # exchanges at most t * min(top_k, num_local_experts) rows. The runtime drops
+        # A2A-v rows past NEURON_RT_DBG_MAX_A2AV_BLOCK_SIZE bytes per peer silently.
+        peer_bytes = t * min(k, num_local_experts) * x_TD.shape[1] * x_TD.element_size()
+        if self._a2av_block_bytes is not None and self._a2av_block_bytes < peer_bytes:
+            raise ValueError(
+                "NEURON_RT_DBG_MAX_A2AV_BLOCK_SIZE="
+                f"{self._a2av_block_bytes} is below the largest neuron_ep per-peer "
+                f"payload ({peer_bytes} bytes: {t} tokens * min(top_k={k}, "
+                f"local experts={num_local_experts}) * {x_TD.shape[1]} hidden * "
+                f"{x_TD.element_size()} bytes), so rows would be dropped silently. "
+                f"Set it to at least {peer_bytes}."
+            )
+        n = t * k
+        # Token-major expansion: row r = t*K + k is token t's embedding, repeated K
+        # times contiguously. Only routing indices are sorted; the kernel gathers
+        # the hidden-state rows via packed source indices.
+        routed_input_ND = x_TD.repeat_interleave(k, dim=0)
+        # Per-row metadata index-aligned with routed_input_ND rows:
+        #   token_indices_per_row_N[r] = t   = origin token id (for combine scatter_add)
+        #   topk_scores_per_row_N[r]   = s_tk = gate score for that (token, expert) pair
+        # Kept in the NeuronEPDispatchMetadata fields named ``*_experts_sorted_N`` (a
+        # historical name): the data is token-major, not expert-sorted, but combine
+        # only needs 1:1 alignment with the kernel row order.
+        arange_N = torch.arange(n, device=x_TD.device)
+        token_indices_per_row_N = arange_N // k
+        topk_scores_per_row_N = topk_scores_TK.reshape(-1)
+        recv_capacity = self._packed_capacity(t, ep_size, num_local_experts)
+
+        with maybe_set_sparse_mesh():
+            return self._dispatch_compact(
+                routed_input_ND,
+                topk_expert_ids_TK,
+                token_indices_per_row_N,
+                topk_scores_per_row_N,
+                num_local_tokens_per_expert_E,
+                n,
+                ep_size,
+                num_local_experts,
+                recv_capacity,
+            )
+
+    # pyrefly: ignore [bad-override]
+    def combine(
+        self,
+        routed_output_RD: torch.Tensor,
+        metadata: NeuronEPDispatchMetadata,
+        x_TD: torch.Tensor,
+        *,
+        num_local_tokens_after_padding: int,
+        local_seq_len_after_padding: int,
+    ) -> torch.Tensor:
+        """Run packed NKI combine, apply scores, and reduce routed rows N -> tokens T.
+
+        The EP path consumes the packed ``[C,H]`` expert output directly.
+        Metadata's ``*_experts_sorted_N`` fields carry token-major (per-row)
+        values -- see ``dispatch`` -- but combine treats them as opaque
+        row-aligned indices/scores.
+
+        With SP (``sp_size > 1``) each rank holds only a ``1/sp_size`` slice of the
+        sequence, so ``token_indices_experts_sorted_N`` are LOCAL token ids. They are
+        offset to GLOBAL positions here and scattered into a global-length buffer, so
+        every SP rank writes a DISJOINT slice (zeros elsewhere). The MoE forward output
+        is declared ``Partial(tp) -> Shard(seq)`` in ``set_moe_sharding_config``, and
+        that DTensor redistribution reduce-scatters these disjoint slices back into a
+        per-rank sequence shard -- which is why the buffer must be global-length and why
+        no TP collective belongs here. This mirrors ``AllToAllTokenDispatcher.combine``
+        (the SP remap is combine-only in both: dispatch keeps indices local because it
+        indexes local tensors).
+        """
+        if self.ep_mesh is None:
+            return LocalTokenDispatcher.combine(
+                self,
+                routed_output_RD,
+                metadata,
+                x_TD,
+                num_local_tokens_after_padding=num_local_tokens_after_padding,
+                local_seq_len_after_padding=local_seq_len_after_padding,
+            )
+        combined_ND = self._combine_rows(routed_output_RD, metadata)
+
+        combined_ND = (
+            combined_ND.to(torch.float32)
+            * metadata.topk_scores_experts_sorted_N.reshape(-1, 1)
+        ).to(x_TD.dtype)
+        dim = x_TD.shape[-1]
+        if self.sp_size > 1:
+            # Global-length buffer: this rank fills only its own disjoint slice (via the
+            # sp_rank offset below); the downstream Partial -> Shard(seq) redistribution
+            # reassembles all SP ranks' slices. moe.py pads the sequence to a multiple of
+            # sp_size before dispatch, which keeps the per-rank token count uniform --
+            # the packed receive layout relies on that uniformity.
+            out_TD = torch.zeros(
+                num_local_tokens_after_padding * self.sp_size,
+                dim,
+                device=x_TD.device,
+                dtype=x_TD.dtype,
+            )
+            token_indices_N = self._sp_global_token_indices(
+                metadata.token_indices_experts_sorted_N,
+                local_seq_len_after_padding,
+            )
+        else:
+            out_TD = torch.zeros_like(x_TD)
+            token_indices_N = metadata.token_indices_experts_sorted_N
+        # TODO: Replace this with a fixed-order NKI token-reduction kernel
+        # that provides deterministic scatter-add semantics on Neuron.
+        # Native Neuron scatter-add is compilable but does not guarantee reduction order.
+        # Functionally equivalent to Tensor.scatter_add in eager mode. Use the
+        # explicit ATen overload so AOT capture preserves a Torch-MLIR-recognized
+        # operator target.
+        out_TD = torch.ops.aten.scatter_add.default(
+            out_TD,
+            0,
+            token_indices_N.reshape(-1, 1).expand(-1, dim),
+            combined_ND,
+        )
+        return out_TD
+
+    def _combine_rows(
+        self,
+        routed_output_RD: torch.Tensor,
+        metadata: NeuronEPDispatchMetadata,
+    ) -> torch.Tensor:
+        """Return packed ``[C,H]`` expert output to its routed source rows ``[N,H]``."""
+        assert self._ep_ranks is not None
+        if routed_output_RD.shape[0] != metadata.compact_capacity:
+            raise ValueError(
+                "neuron_ep compact combine expects expert output with "
+                f"capacity ({metadata.compact_capacity}) rows. "
+                f"got {routed_output_RD.shape[0]}."
+            )
+        return unpermute_a2av_combine_packed(
+            routed_output_RD,
+            metadata.packed_source_indices_N,
+            metadata.send_counts_Ee,
+            metadata.recv_counts_1E,
+            self._ep_ranks,
+            metadata.regroup_indices_C,
+            zero_tail=self.zero_recv_tail,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TokenSwitchDispatchMetadata(LocalDispatchMetadata):
+    """Metadata returned by TokenSwitchDispatcher.dispatch() for use in combine().
+
+    As in ``NeuronEPDispatchMetadata``, the ``*_experts_sorted_N`` fields are
+    token-major and index-aligned with the routed rows.
+    """
+
+    routing: object  # torch.distributed._token_switch.Routing for this dispatch
+    num_received_tokens_1: torch.Tensor  # int32 [1], live rows in the receive buffer
+
+
+class TokenSwitchDispatcher(NeuronEPTokenDispatcher):
+    """``neuron_ep`` with ``TokenSwitchNeuron`` moving the rows between EP ranks.
+
+    Routing, capacity, checks, scoring, and the SP-aware token reduction are
+    ``NeuronEPTokenDispatcher``'s. Only the transport differs: dispatch sends one
+    row per (token, expert) pair through ``TokenSwitchNeuron`` with unit weights,
+    and combine returns each row unweighted. TokenSwitch combine sums a token's
+    rows without weights, and on torch 2.14 its dispatch gives the weights no
+    gradient (pytorch#201470), so the scores stay on this rank, where ``combine``
+    applies them under autograd and the router still trains.
+
+    ``TokenSwitchNeuron`` is built in ``wire_meshes``, outside ``torch.compile``,
+    so its receive capacity must be known before the first dispatch. Set
+    ``capacity_per_expert`` to at least the per-rank token count; the capacity is
+    then ``EP * min(top_k, num_local_experts) * capacity_per_expert``, aligned.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(NeuronEPTokenDispatcher.Config):
+        # Model hidden dim, threaded by the builder to size TokenSwitchNeuron.
+        hidden_dim: int | None = None
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        self.hidden_dim = config.hidden_dim
+        self._token_switch = None
+
+    def wire_meshes(self, *, ep_mesh, tp_mesh) -> None:
+        super().wire_meshes(ep_mesh=ep_mesh, tp_mesh=tp_mesh)
+        if ep_mesh is None:
+            return
+        if self._cap_override is None or self.hidden_dim is None:
+            raise ValueError(
+                "token_switch_neuron needs capacity_per_expert (at least the "
+                "per-rank token count) and hidden_dim to size TokenSwitchNeuron "
+                "before compile."
+            )
+        from torch_neuronx.distributed.token_switch import TokenSwitchNeuron
+
+        ep_size = ep_mesh.size()
+        self._token_switch = TokenSwitchNeuron(
+            ep_mesh.get_group(),
+            self.num_experts,
+            max_dispatch_tokens_per_rank=self._cap_override * self.top_k,
+            max_recv_tokens_per_rank=self._packed_capacity(
+                self._cap_override, ep_size, self.num_experts // ep_size
+            ),
+            # float32 is the widest token dtype TokenSwitchNeuron accepts.
+            max_token_bytes=self.hidden_dim * 4,
+        )
+
+    # pyrefly: ignore [bad-override]
+    def _dispatch_compact(
+        self,
+        routed_input_ND: torch.Tensor,
+        topk_expert_ids_TK: torch.Tensor,
+        token_indices_per_row_N: torch.Tensor,
+        topk_scores_per_row_N: torch.Tensor,
+        num_local_tokens_per_expert_E: torch.Tensor,
+        n: int,
+        ep_size: int,
+        num_local_experts: int,
+        recv_capacity: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, TokenSwitchDispatchMetadata]:
+        """Send the token-major rows and return them in local-expert-major order."""
+        del num_local_tokens_per_expert_E, ep_size
+        assert self._token_switch is not None
+        routing = self._token_switch.create_routing(topk_expert_ids_TK.reshape(n, 1))
+        routed_input_RD, _, local_ids_R1 = self._token_switch.dispatch(
+            routing,
+            routed_input_ND,
+            torch.ones(n, 1, device=routed_input_ND.device),
+            recv_capacity,
+        )
+        # Unused receive rows have local id -1, so they count for no expert.
+        experts_e = torch.arange(num_local_experts, device=local_ids_R1.device)
+        counts_e = (local_ids_R1 == experts_e).sum(0, dtype=torch.int32)
+        num_received_tokens_1 = counts_e.sum(dtype=torch.int32).view(1)
+        # As in neuron_ep, the last local expert's count also covers the unused tail.
+        padded_counts_e = torch.cat(
+            (counts_e[:-1], counts_e[-1:] + recv_capacity - num_received_tokens_1)
+        )
+        metadata = TokenSwitchDispatchMetadata(
+            token_indices_experts_sorted_N=token_indices_per_row_N,
+            topk_scores_experts_sorted_N=topk_scores_per_row_N,
+            routing=routing,
+            num_received_tokens_1=num_received_tokens_1,
+        )
+        return routed_input_RD, padded_counts_e, metadata
+
+    # pyrefly: ignore [bad-override]
+    def _combine_rows(
+        self,
+        routed_output_RD: torch.Tensor,
+        metadata: TokenSwitchDispatchMetadata,
+    ) -> torch.Tensor:
+        assert self._token_switch is not None
+        return self._token_switch.combine(
+            metadata.routing, routed_output_RD.contiguous()
+        )
 
 
 @dataclass(frozen=True, kw_only=True)

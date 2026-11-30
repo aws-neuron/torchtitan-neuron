@@ -1,8 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
 import os
 import shutil
@@ -14,10 +15,18 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
 from torch.utils.data import DataLoader
-from torchtitan.components.checkpoint import CheckpointManager, MODEL, ModelWrapper
+from torchtitan.components.checkpoint import (
+    CheckpointManager,
+    FusedQKVLoadPlanner,
+    MODEL,
+    ModelWrapper,
+)
+from torchtitan.models.common.attention import FusedQKVLinear
+from torchtitan.models.common.nn_modules import Linear
 
 
 class FakeOptimizersContainer:
@@ -160,7 +169,13 @@ class TestCheckpointManager(unittest.TestCase):
         shutil.rmtree(self.base_temp_dir)
         time.sleep(0.1)
 
-    def fake_save(self, state_dict: dict, checkpoint_id: str, storage_writer=None):
+    def fake_save(
+        self,
+        state_dict: dict,
+        checkpoint_id: str,
+        storage_writer=None,
+        process_group=None,
+    ):
         os.makedirs(checkpoint_id, exist_ok=True)
         sd_to_save = {}
         for key, val in state_dict.items():
@@ -170,7 +185,7 @@ class TestCheckpointManager(unittest.TestCase):
                 sd_to_save[key] = val
         torch.save(sd_to_save, os.path.join(checkpoint_id, "state_dict.pt"))
 
-    def fake_load(self, states: dict, checkpoint_id=None):
+    def fake_load(self, states: dict, checkpoint_id=None, process_group=None):
         path = os.path.join(checkpoint_id, "state_dict.pt")
         loaded = torch.load(path, weights_only="False")
         for key, val in loaded.items():
@@ -209,6 +224,36 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertTrue(torch.equal(self.model_part.weight, w0))
         self.assertTrue(torch.equal(self.model_part.bias, b0))
         self.assertTrue(torch.equal(self.optimizers._fake_param, p0))
+        manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    @mock.patch("torchtitan.components.checkpoint.dcp.save")
+    @mock.patch("torchtitan.components.checkpoint.dcp.load")
+    @mock.patch("torch.distributed.get_backend", return_value="nccl")
+    @mock.patch("torch.distributed.is_initialized", return_value=True)
+    def test_sync_save_and_load_use_the_gloo_group(
+        self, mock_initialized, mock_backend, mock_load, mock_save, mock_rank
+    ):
+        mock_save.side_effect = self.fake_save
+        mock_load.side_effect = self.fake_load
+        manager = CheckpointManager(
+            dataloader=self.data_loader,
+            model_parts=self.model_parts,
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            states=self.states,
+            config=self.trainer_config.checkpoint,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+        manager.save(curr_step=1)
+        manager.load(step=1)
+        # "pg" is what the patched dist.new_group returns.
+        self.assertEqual(
+            torch.distributed.new_group.call_args.kwargs, {"backend": "gloo"}
+        )
+        self.assertEqual(mock_save.call_args.kwargs["process_group"], "pg")
+        self.assertEqual(mock_load.call_args.kwargs["process_group"], "pg")
         manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
@@ -322,6 +367,68 @@ class TestCheckpointManager(unittest.TestCase):
         args, kwargs = mock_load.call_args
         self.assertEqual(kwargs.get("checkpoint_id"), expected)
         self.assertTrue(res)
+        manager.close()
+
+    @mock.patch("torch.distributed.get_rank", return_value=0)
+    def test_model_only_load_can_stream_fused_qkv_with_one_dcp_load(self, mock_rank):
+        source = FusedQKVLinear.Config(
+            head_dim=2,
+            n_heads=4,
+            n_kv_heads=2,
+            wqkv=Linear.Config(in_features=3, out_features=16, bias=True),
+        ).build()
+        destination = FusedQKVLinear.Config(
+            head_dim=2,
+            n_heads=4,
+            n_kv_heads=2,
+            wqkv=Linear.Config(in_features=3, out_features=16, bias=True),
+        ).build()
+        with torch.no_grad():
+            source.wqkv.weight.copy_(torch.randn_like(source.wqkv.weight))
+            source.wqkv.bias.copy_(torch.randn_like(source.wqkv.bias))
+            destination.wqkv.weight.zero_()
+            destination.wqkv.bias.zero_()
+
+        checkpoint_path = os.path.join(self.test_folder, "seed", "step-0")
+        dcp.save(source.state_dict(), checkpoint_id=checkpoint_path)
+
+        cfg = self.trainer_config.checkpoint
+        cfg.folder = "checkpoints"
+        cfg.initial_load_path = checkpoint_path
+        cfg.initial_load_model_only = True
+        cfg.load_only = True
+        cfg.load_model_state_dict_with_streaming_planner = True
+
+        manager = CheckpointManager(
+            dataloader=self.data_loader,
+            model_parts=[destination],
+            optimizers=self.optimizers,
+            lr_schedulers=self.lr_schedulers,
+            states=self.states,
+            config=cfg,
+            sd_adapter=None,
+            base_folder=self.trainer_config.dump_folder,
+        )
+
+        with (
+            mock.patch(
+                "torchtitan.components.checkpoint.dcp.load", wraps=dcp.load
+            ) as mock_load,
+            mock.patch(
+                "torchtitan.models.common.attention.torch.cat",
+                side_effect=AssertionError(
+                    "streaming fused-QKV loading must not allocate a cat buffer"
+                ),
+            ),
+        ):
+            self.assertTrue(manager.load())
+
+        mock_load.assert_called_once()
+        self.assertIsInstance(
+            mock_load.call_args.kwargs["planner"], FusedQKVLoadPlanner
+        )
+        torch.testing.assert_close(destination.wqkv.weight, source.wqkv.weight)
+        torch.testing.assert_close(destination.wqkv.bias, source.wqkv.bias)
         manager.close()
 
     @mock.patch("torch.distributed.get_rank", return_value=0)
@@ -687,7 +794,12 @@ class TestCheckpointManager(unittest.TestCase):
     @mock.patch("torchtitan.components.checkpoint.dcp.load")
     @mock.patch("torchtitan.components.checkpoint.dcp.save")
     def test_verify_prefix(self, mock_save, mock_load, mock_rank):
-        def fake_save(state_dict: dict, checkpoint_id: str, storage_writer=None):
+        def fake_save(
+            state_dict: dict,
+            checkpoint_id: str,
+            storage_writer=None,
+            process_group=None,
+        ):
             self.assertIn("bias", state_dict)
             self.assertIn("weight", state_dict)
             # No model prefix
@@ -699,7 +811,7 @@ class TestCheckpointManager(unittest.TestCase):
                 self.assertNotIn("optimizer", state_dict)
             return
 
-        def fake_load(state_dict: dict, checkpoint_id=None):
+        def fake_load(state_dict: dict, checkpoint_id=None, process_group=None):
             self.assertIn("bias", state_dict)
             self.assertIn("weight", state_dict)
             # No model prefix
@@ -764,9 +876,11 @@ class TestConfigPostInit(unittest.TestCase):
     def test_valid_default_config(self):
         """Verify that default values pass initialization."""
         try:
-            CheckpointManager.Config()
+            cfg = CheckpointManager.Config()
         except Exception as e:
             self.fail(f"Default Config raised {type(e).__name__} unexpectedly!")
+
+        self.assertFalse(cfg.load_model_state_dict_with_streaming_planner)
 
     def test_sanity_and_range_checks(self):
         """Test basic field validation like empty strings and negative numbers."""
@@ -807,6 +921,15 @@ class TestConfigPostInit(unittest.TestCase):
                 initial_load_in_hf=True, initial_load_model_only=False
             )
         CheckpointManager.Config(initial_load_in_hf=True, initial_load_path=None)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "load_model_state_dict_with_streaming_planner requires load_only=True",
+        ):
+            CheckpointManager.Config(
+                load_model_state_dict_with_streaming_planner=True,
+                load_only=False,
+            )
 
         # HF quantized requires HF enabled
         with self.assertRaisesRegex(ValueError, "requires initial_load_in_hf"):
@@ -907,6 +1030,34 @@ class TestModelWrapper(unittest.TestCase):
         self.assertEqual(sd2["a"].untyped_storage().data_ptr(), ptr_a)
         # ... and the in-place refresh picked up the updated parameter.
         self.assertTrue(torch.all(sd2["a"] == 1.0))
+
+    def test_cache_can_be_disabled_for_load_only(self):
+        class HookedModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.zeros(4, 2, 3))
+                self.register_state_dict_post_hook(self._split)
+
+            @staticmethod
+            def _split(module, state_dict, prefix, local_metadata):
+                w = state_dict.pop(f"{prefix}w")
+                state_dict[f"{prefix}a"] = w[:, 0].contiguous()
+
+        model = HookedModule()
+        wrapper = ModelWrapper(model, cache_state_dict=False)
+
+        sd1 = wrapper.state_dict()
+        ptr_a = sd1["a"].untyped_storage().data_ptr()
+        self.assertIsNone(wrapper.cached_state_dict)
+
+        with torch.no_grad():
+            model.w.fill_(3.0)
+
+        sd2 = wrapper.state_dict()
+        self.assertIsNot(sd2, sd1)
+        self.assertNotEqual(sd2["a"].untyped_storage().data_ptr(), ptr_a)
+        self.assertTrue(torch.all(sd2["a"] == 3.0))
+        self.assertIsNone(wrapper.cached_state_dict)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import spmd_types as spmd
 import torch
 import torch.nn as nn
 from expecttest import assert_expected_inline
-from torch.distributed.tensor import distribute_tensor, Shard
+from torch.distributed.tensor import distribute_tensor, DTensor, Shard
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorTestBase,
     with_comms,
@@ -21,7 +21,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 from torchtitan.distributed.parallel_dims import MeshAxisName, ParallelDims, SpmdLayout
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.protocols.module import Module, ModuleDict, ModuleList, Sequential
-from torchtitan.protocols.sharding import ShardingConfig
+from torchtitan.protocols.sharding import LocalMapConfig, ShardingConfig
 
 
 class TestModuleInitStates(unittest.TestCase):
@@ -412,6 +412,31 @@ class TestModuleRedistributionDTensor(DTensorTestBase):
             str(cm.exception),
             """Identity: output DTensor has placements (Shard(dim=0),), but out_src_shardings expects (Replicate(),).""",
         )
+
+    class Double(Module):
+        def forward(self, x):
+            return x * 2
+
+    @with_comms
+    def test_local_map_input_keeps_grad_after_redistribution(self):
+        parallel_dims = self._parallel_dims()
+        mesh = parallel_dims.get_mesh("tp")
+        replicate = SpmdLayout({MeshAxisName.TP: spmd.R})
+        module = self.Double()
+        module._sharding_config = ShardingConfig(
+            in_src_shardings={"x": SpmdLayout({MeshAxisName.TP: spmd.S(0)})},
+            in_dst_shardings={"x": replicate},
+            out_src_shardings=replicate,
+            local_map=LocalMapConfig(in_grad_placements=(replicate,)),
+        )
+        module.parallelize(parallel_dims)
+
+        x_local = torch.randn(4, 4, device=self.device_type, requires_grad=True)
+        x = DTensor.from_local(x_local, mesh, (Shard(0),), run_check=False)
+        module(x).to_local().sum().backward()
+
+        self.assertIsNotNone(x_local.grad)
+        self.assertEqual(x_local.grad, torch.full_like(x_local, 2.0))
 
 
 class TestVerifyModuleProtocol(unittest.TestCase):

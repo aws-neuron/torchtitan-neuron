@@ -1,17 +1,19 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import cast, Literal, Protocol
 
 import spmd_types as spmd
-
 import torch
+import torch.distributed._functional_collectives as funcol
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
 from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_size
@@ -20,7 +22,12 @@ from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.nn_modules import Linear
 from torchtitan.protocols.module import Module
 
-from .token_dispatcher import DeepEPTokenDispatcher, LocalTokenDispatcher
+from .token_dispatcher import (
+    DeepEPTokenDispatcher,
+    LocalTokenDispatcher,
+    NeuronEPTokenDispatcher,
+)
+
 
 # Shape suffix legend
 # (https://medium.com/@NoamShazeer/shape-suffixes-good-coding-style-f836e72e24fd):
@@ -53,6 +60,15 @@ class GroupedExperts(Module):
             torch.empty(config.num_experts, config.hidden_dim, config.dim)
         )
         self.token_dispatcher = config.token_dispatcher.build()
+
+    def _experts_forward_with_metadata(
+        self,
+        x_RD: torch.Tensor,
+        num_tokens_per_expert_E: torch.Tensor,
+        metadata: object,
+    ) -> torch.Tensor:
+        """Expert computation hook that may consult dispatch metadata (default: ignore it)."""
+        return self._experts_forward(x_RD, num_tokens_per_expert_E)
 
     def _experts_forward(
         self,
@@ -143,8 +159,8 @@ class GroupedExperts(Module):
             num_local_tokens_per_expert_E,
         )
         with maybe_set_sparse_mesh():
-            routed_output_RD = self._experts_forward(
-                routed_input_RD, num_global_tokens_per_local_expert_e
+            routed_output_RD = self._experts_forward_with_metadata(
+                routed_input_RD, num_global_tokens_per_local_expert_e, metadata
             )
         out_TD = self.token_dispatcher.combine(
             routed_output_RD,
@@ -160,6 +176,18 @@ class GroupedExperts(Module):
     def parallelize(self, parallel_dims) -> None:
         """Parallelize expert weights, then wire EP/TP meshes on the dispatcher
         so dispatch/combine see the right meshes at runtime."""
+        ep_mesh = parallel_dims.get_optional_mesh("ep")
+        if (
+            isinstance(self.token_dispatcher, NeuronEPTokenDispatcher)
+            and ep_mesh is not None
+            and self.num_experts // ep_mesh.size() > 1
+            and type(self)._experts_forward is GroupedExperts._experts_forward
+        ):
+            raise ValueError(
+                "neuron_ep with more than one local expert per rank returns "
+                "per-expert counts that are not grouped-mm aligned; "
+                "use BWMMGroupedExperts."
+            )
         super().parallelize(parallel_dims)
         # TODO(@pianpwk): With spmd_types and set_current_spmd_mesh, replace wire_meshes
         # with current_spmd_mesh calls inside AllToAllTokenDispatcher and
@@ -208,15 +236,38 @@ class TokenChoiceTopKRouter(Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Balanced round-robin expert assignment.
         Returns (topk_expert_ids_BLK ``(B, L, K)`` LongTensor, topk_scores_BLK ``(B, L, K)`` FloatTensor).
+
+        Under TP/SP the scores are a token-sharded DTensor. The round-robin then runs
+        over each rank's local tokens, so every rank sends the same balanced load.
         """
-        bs, slen, _ = scores_BLE.shape
+        is_dtensor = isinstance(scores_BLE, DTensor)
+        if is_dtensor:
+            assert all(
+                p.is_replicate() or (p.is_shard() and p.dim != scores_BLE.ndim - 1)
+                for p in scores_BLE.placements
+            ), f"expected replicated or token-sharded scores, got {scores_BLE.placements}"
+        # Only the local shape is read; no gradient flows through to_local here.
+        local_BLE = scores_BLE.to_local() if is_dtensor else scores_BLE
+        bs, slen, _ = local_BLE.shape
         # Round-robin indices with exact balance
         topk_expert_ids_BLK = (
             torch.arange(
-                bs * slen * self.top_k, device=scores_BLE.device, dtype=torch.int64
+                bs * slen * self.top_k, device=local_BLE.device, dtype=torch.int64
             ).reshape(bs, slen, self.top_k)
             % self.num_experts
         )
+        if is_dtensor:
+            # gather rejects a plain index on DTensor scores; shard the ids like the
+            # scores so each rank gathers its own tokens. The global shape is passed
+            # explicitly so uneven sequence shards keep matching the scores.
+            global_slen = scores_BLE.shape[1]
+            topk_expert_ids_BLK = DTensor.from_local(
+                topk_expert_ids_BLK,
+                scores_BLE.device_mesh,
+                scores_BLE.placements,
+                shape=torch.Size((scores_BLE.shape[0], global_slen, self.top_k)),
+                stride=(global_slen * self.top_k, self.top_k, 1),
+            )
         topk_scores_BLK = scores_BLE.gather(dim=-1, index=topk_expert_ids_BLK)
         return topk_expert_ids_BLK, topk_scores_BLK
 
@@ -350,6 +401,9 @@ class MoE(Module):
         experts: GroupedExperts.Config
         router: TokenChoiceTopKRouter.Config
         load_balance_coeff: float | None = 1e-3
+        # "expert_bias": aux-loss-free bias (default). "global_aux_loss": Qwen3's global-batch
+        # load-balancing loss with coefficient load_balance_coeff (see attach_global_batch_lbl).
+        load_balancing: Literal["expert_bias", "global_aux_loss"] = "expert_bias"
         shared_experts: FeedForward.Config | None = None
         # TODO(pianpwk): Remove this once MoE combine can derive the local
         # sequence shape directly from the input layout.
@@ -371,8 +425,15 @@ class MoE(Module):
         #       expert_bias_E is updated outside the model in an optimizer step pre hook
         #       to work with gradient accumulation.
         self.load_balance_coeff = config.load_balance_coeff
+        self.load_balancing = config.load_balancing
+        if self.load_balancing not in ("expert_bias", "global_aux_loss"):
+            raise ValueError(f"unknown load_balancing {self.load_balancing!r}")
+        # Set by the trainer for the global-batch loss (see attach_global_batch_lbl).
+        self.lbl_batch_mesh: DeviceMesh | None = None
+        self.lbl_num_microbatches: int = 1
         if self.load_balance_coeff is not None:
             assert self.load_balance_coeff > 0.0
+        if self.load_balance_coeff is not None and self.load_balancing == "expert_bias":
             self.register_buffer(
                 "expert_bias_E",
                 torch.zeros(num_experts, dtype=torch.float32),
@@ -463,6 +524,11 @@ class MoE(Module):
         #       effect on the expert bias update thanks to the torch.sign() operator.
         with torch.no_grad():
             self.tokens_per_expert_E.add_(num_local_tokens_per_expert_E)
+        lbl = (
+            self.load_balancing == "global_aux_loss"
+            and self.load_balance_coeff is not None
+            and torch.is_grad_enabled()
+        )
 
         out_BLD = self.experts(
             x_BLD,
@@ -507,6 +573,14 @@ class MoE(Module):
             # Drop the tokens padded on for SP sharding, restoring (B, L, D).
             out_BLD = out_BLD[:, : L - seq_pad, :]
         # ---------------------------------------------------------------------
+        if lbl:
+            out_BLD = attach_global_batch_lbl(
+                out_BLD,
+                num_local_tokens_per_expert_E,
+                scores_BLE.sum(dim=(0, 1)),
+                self,
+                top_k=self.router.top_k,
+            )
         return out_BLD
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
@@ -519,7 +593,91 @@ class MoE(Module):
             self.tokens_per_expert_E = torch.zeros(
                 self.experts.num_experts, dtype=torch.float32
             )
-            if self.load_balance_coeff is not None:
+            if self.expert_bias_E is not None:
                 self.expert_bias_E = torch.zeros(
                     self.experts.num_experts, dtype=torch.float32
                 )
+
+
+class _AttachAuxLoss(torch.autograd.Function):
+    """Identity on ``x``; backward seeds ``aux`` with 1 inside the caller's own backward."""
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def forward(ctx, x, aux):
+        ctx.save_for_backward(aux)
+        return x
+
+    @staticmethod
+    # pyrefly: ignore [bad-override]
+    def backward(ctx, grad_x):
+        (aux,) = ctx.saved_tensors
+        return grad_x, torch.ones_like(aux)
+
+
+def uses_global_batch_lbl(model: nn.Module) -> bool:
+    return any(
+        getattr(m, "load_balancing", None) == "global_aux_loss"
+        and m.load_balance_coeff is not None
+        for m in model.modules()
+    )
+
+
+class _GlobalBatchLBLModule(Protocol):
+    """The state ``attach_global_batch_lbl`` reads from an MoE layer (MoE or a backend MoE)."""
+
+    load_balance_coeff: float | None
+    lbl_batch_mesh: DeviceMesh | None
+    lbl_num_microbatches: int
+
+
+def configure_global_batch_lbl(
+    model_parts: list[nn.Module],
+    *,
+    batch_mesh: DeviceMesh | None,
+    num_forwards: int,
+) -> None:
+    """Give each global-batch-LBL MoE its token-count group and the step's forward count."""
+    for part in model_parts:
+        for m in part.modules():
+            if getattr(m, "load_balancing", None) == "global_aux_loss":
+                lbl_module = cast(_GlobalBatchLBLModule, m)
+                lbl_module.lbl_batch_mesh = batch_mesh
+                lbl_module.lbl_num_microbatches = num_forwards
+
+
+def attach_global_batch_lbl(
+    x: torch.Tensor,
+    counts_E: torch.Tensor,
+    prob_mass_E: torch.Tensor,
+    moe: _GlobalBatchLBLModule,
+    *,
+    top_k: int,
+) -> torch.Tensor:
+    """Attach Qwen3's global-batch load-balancing loss (arXiv 2501.11873) to ``x``.
+
+    ``coeff * E * sum_i f_i * P_i``: ``f_i`` from token counts summed over every rank holding
+    distinct tokens (``moe.lbl_batch_mesh``), ``P_i`` this rank's probability mass over the step's
+    global token count, so ranks sum to the global-batch loss and micro-batches share the step's
+    normalization like the main loss.
+    The token count is every routed token, as in Megatron's aux loss (with masked labels it exceeds
+    the main loss's valid-token count). It is attached rather than added to the main loss so its gradient flows inside this layer's
+    backward: a loss-level term reaches every layer at once and, under activation checkpointing,
+    recomputes every block at once (2x peak memory). Each micro-batch uses its own global counts
+    (Megatron's running mean is a follow-up).
+    """
+    counts_E, prob_mass_E = (
+        t.full_tensor() if isinstance(t, DTensor) else t
+        for t in (counts_E.detach().float(), prob_mass_E)
+    )
+    if moe.lbl_batch_mesh is not None:
+        counts_E = funcol.all_reduce(counts_E, "sum", moe.lbl_batch_mesh)
+    global_tokens = counts_E.sum() / top_k * moe.lbl_num_microbatches
+    assert moe.load_balance_coeff is not None
+    aux = (
+        moe.load_balance_coeff
+        * counts_E.numel()
+        * (counts_E / counts_E.sum() * prob_mass_E).sum()
+        / global_tokens
+    )
+    return _AttachAuxLoss.apply(x, aux)
