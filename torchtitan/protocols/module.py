@@ -621,7 +621,11 @@ class Module(nn.Module, Configurable):
                 if not check_dtensor_placements_match(
                     value.placements, desired, value.ndim
                 ):
-                    value = value.redistribute(placements=desired, async_op=True)
+                    # local_map unwraps an async result with wait(), which drops its autograd graph.
+                    value = value.redistribute(
+                        placements=desired,
+                        async_op=sharding_config.local_map is None,
+                    )
 
             new_kwargs[name] = value
 

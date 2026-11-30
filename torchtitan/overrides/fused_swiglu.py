@@ -1,8 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
 # pyrefly: ignore-errors
 
@@ -53,9 +54,11 @@ from dataclasses import dataclass, replace
 
 import spmd_types as spmd
 import torch
-import triton
-import triton.language as tl
+import torch.nn.functional as F
 
+# Without triton, triton_compat's jit stubs raise only when a kernel is launched,
+# so the Neuron kernels registered below still import.
+from torch._inductor.runtime.triton_compat import tl, triton
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.experimental import local_map
 
@@ -64,6 +67,7 @@ from torchtitan.models.common.decoder_sharding import dense_param_placement
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import GroupedExperts
 from torchtitan.protocols.sharding import ShardingConfig
+from torchtitan.tools.utils import device_type
 
 __all__ = [
     "FusedGroupedExperts",
@@ -359,6 +363,38 @@ def silu_and_mul_setup_context(ctx, inputs, output):
 silu_and_mul_op.register_autograd(
     silu_and_mul_autograd_backward, setup_context=silu_and_mul_setup_context
 )
+
+# "neuron" is only a valid device string once torch_neuronx is loaded.
+if device_type == "neuron":
+
+    @silu_and_mul_op.register_kernel("neuron")
+    def _silu_and_mul_forward_neuron(
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        offsets: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Unfused ``silu(gate) * up`` from standard ops (fp32 math).
+
+        Computes every row; rows past ``offsets[-1]`` are never read downstream.
+        TODO: replace with a fused NKI kernel if one becomes available.
+        """
+        return (F.silu(gate.float()) * up.float()).to(gate.dtype).contiguous()
+
+    @silu_and_mul_backward_op.register_kernel("neuron")
+    def _silu_and_mul_backward_neuron(
+        grad_out: torch.Tensor,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Backward of ``_silu_and_mul_forward_neuron`` from standard ops (fp32 math)."""
+        grad_fp32, gate_fp32 = grad_out.float(), gate.float()
+        sigmoid = torch.sigmoid(gate_fp32)
+        grad_gate = (
+            grad_fp32 * up.float() * sigmoid * (1.0 + gate_fp32 * (1.0 - sigmoid))
+        )
+        grad_up = grad_fp32 * gate_fp32 * sigmoid
+        return grad_gate.to(gate.dtype).contiguous(), grad_up.to(up.dtype).contiguous()
 
 
 def _make_fused_gate_up_init(

@@ -1,8 +1,9 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
 #
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
+# Modifications Copyright (c) Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the BSD-3-Clause license.
 
 # This file provides the util functions to apply activation checkpointing to the model.
 # Technically, this is not a part of distributed, but distributed module is the best place to put it.
@@ -28,6 +29,25 @@ from torchtitan.config import Configurable
 from torchtitan.tools.logging import logger
 
 
+# Neuron MXFP8 MoE expert kernels. Saving their output and gate/up checkpoint keeps
+# the backward from re-running the forward kernel (see
+# ``SelectiveAC.Config.save_moe_expert_kernels``).
+_MOE_EXPERT_KERNEL_OPS = (
+    (torch.ops, "neuron_moe.mxfp8_moe_fwd.default"),
+    (torch.ops, "neuron_moe.mxfp8_moe_fwd_prequantized.default"),
+)
+
+
+def _resolve_op(root, path: str):
+    """The op at ``root.<path>``, or None when it is not registered."""
+    try:
+        for part in path.split("."):
+            root = getattr(root, part)
+    except AttributeError:
+        return None
+    return root
+
+
 def _get_default_save_ops() -> set:
     """Returns the default set of ops whose activations should be saved
     (compute + comm).
@@ -48,6 +68,15 @@ def _get_default_save_ops() -> set:
         # FlexAttention (torch.ops.higher_order.flex_attention is the same object)
         torch._higher_order_ops.flex_attention,
         torch.ops.aten.linear.default,
+        # Neuron MXFP8: these replace aten.linear, so they need the same save treatment.
+        # Without them the backward re-runs the forward, which re-does the encoding
+        # all-gathers.
+        # Tuple form: silently skipped off Neuron.
+        (torch.ops, "neuron._scaled_mm.default"),
+        (torch.ops, "neuron.fused_quantize_mx_scaled_mm.default"),
+        (torch.ops, "neuron.prequantized_mx_scaled_mm_nki.default"),
+        (torch.ops, "neuron.fused_quantize_mx_scaled_mm_nki.default"),
+        *_MOE_EXPERT_KERNEL_OPS,
         # topk can be non-deterministic; save to keep MoE expert assignments
         # stable between forward and recompute.
         torch.ops.aten.topk.default,
@@ -73,13 +102,9 @@ def _get_default_save_ops() -> set:
         ops = {}
         for spec in op_specs:
             if isinstance(spec, tuple):
-                obj, path = spec
-                try:
-                    for part in path.split("."):
-                        obj = getattr(obj, part)
+                obj = _resolve_op(*spec)
+                if obj is not None:
                     ops[obj] = CheckpointPolicy.MUST_SAVE
-                except AttributeError:
-                    pass
             else:
                 ops[spec] = CheckpointPolicy.MUST_SAVE
         return ops
@@ -105,7 +130,6 @@ def _disable_dynamo_lru_cache() -> None:
     # here is to disable the LRU cache, and select graphs in insertion order instead.
     #
     # Also see: https://github.com/pytorch/pytorch/issues/166926
-    # pyrefly: ignore [missing-attribute]
     torch._C._dynamo.eval_frame._set_lru_cache(False)
 
 
@@ -187,8 +211,9 @@ class SelectiveAC(ActivationCheckpointing):
 
     Saves the outputs of compute/communication ops that are expensive to
     recompute (see ``get_save_ops``) while recomputing the rest, and recomputes
-    every second matmul to balance memory and compute. Override ``get_save_ops``
-    in a subclass to tune which ops are saved.
+    every ``matmul_recompute_freq``-th matmul (default: every second) to balance
+    memory and compute. Override ``get_save_ops`` in a subclass to tune which
+    ops are saved.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -206,15 +231,47 @@ class SelectiveAC(ActivationCheckpointing):
         ANY mm with shape matching (*, in) x (in, out) will be force recomputed.
         """
 
+        matmul_recompute_freq: int = 2
+        """
+        Recompute one matmul/linear out of every ``matmul_recompute_freq`` under
+        the default SAC policy (the rest are saved). ``2`` (default) recomputes
+        every second matmul, matching the historical policy; larger values
+        recompute fewer matmuls (save more); ``0`` saves every matmul (recompute
+        none) -- used by memory-headroom configs that need all mms saved.
+        Matmuls matched by ``force_recompute_mm_shapes_by_fqns`` are always
+        recomputed regardless of this value. Must be >= 0.
+        """
+
+        save_moe_expert_kernels: bool = True
+        """
+        Save the outputs of the fused Neuron MXFP8 MoE expert kernels
+        (``neuron_moe.mxfp8_moe_fwd*``: the expert output and the gate/up
+        checkpoint). ``False`` recomputes the expert forward in the backward
+        instead, as SelectiveAC already does for experts that run as unlisted
+        kernels (e.g. the BF16 NKI experts), so both precisions save the same ops.
+        The Qwen3-235B neuron_ep recipes set ``False``: their expert kernel buffers
+        are sized for the worst-case expert-parallel receive.
+        """
+
     def get_save_ops(self) -> set:
         """Returns the set of ops whose activations should be saved. Override
         to customize the save set."""
-        return _get_default_save_ops()
+        save_ops = _get_default_save_ops()
+        if not cast("SelectiveAC.Config", self.config).save_moe_expert_kernels:
+            save_ops -= {
+                _resolve_op(root, path) for root, path in _MOE_EXPERT_KERNEL_OPS
+            }
+        return save_ops
 
     def _wrap_block(
         self, module: nn.Module, *, base_fqn: str | None = None
     ) -> nn.Module:
         config = cast("SelectiveAC.Config", self.config)
+        if config.matmul_recompute_freq < 0:
+            raise ValueError(
+                "matmul_recompute_freq must be >= 0, got "
+                f"{config.matmul_recompute_freq}"
+            )
         save_ops = self.get_save_ops()
 
         # Collect weight shapes to force-recompute, stored as mm RHS shape
@@ -239,6 +296,10 @@ class SelectiveAC(ActivationCheckpointing):
         # Some backends (e.g. PrivateUse1) register aten.linear as a leaf op
         # instead of decomposing it into aten.mm, so we must handle both.
         mm_ops = (torch.ops.aten.mm.default, torch.ops.aten.linear.default)
+        # The policy closure captures only plain values: torch.compile precompile
+        # pickles what the guard state reaches, and a nested config class cannot be
+        # pickled by reference.
+        mm_recompute_freq = config.matmul_recompute_freq
 
         def _get_custom_policy():
             meta = {"forward_mm_count": 0, "recompute_mm_count": 0}
@@ -266,9 +327,14 @@ class SelectiveAC(ActivationCheckpointing):
                         return CheckpointPolicy.PREFER_RECOMPUTE
                     meta[mm_count_key] += 1
 
-                # Save all compute/comm ops, except every second mm/linear.
+                # Save all compute/comm ops, except every
+                # matmul_recompute_freq-th mm/linear (freq=0 saves every mm).
                 if func in save_ops:
-                    if func in mm_ops and meta[mm_count_key] % 2 == 0:
+                    if (
+                        func in mm_ops
+                        and mm_recompute_freq != 0
+                        and meta[mm_count_key] % mm_recompute_freq == 0
+                    ):
                         return CheckpointPolicy.PREFER_RECOMPUTE
                     return CheckpointPolicy.MUST_SAVE
                 return CheckpointPolicy.PREFER_RECOMPUTE
